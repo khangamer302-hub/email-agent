@@ -1,9 +1,13 @@
 import re
+from typing import Annotated
 
-from fastapi import FastAPI
+import httpx
+
+from fastapi import FastAPI, Header, HTTPException
 from fastmcp import Client
 from pydantic import BaseModel, Field
 
+from gmail import BASE_URL, gmail_client
 from mail_tools import mcp
 
 app = FastAPI(title="Inbox Assistant")
@@ -71,4 +75,72 @@ async def chat(request: ChatRequest):
     return ChatResponse(
         answer="Try `Show unread emails`, `Search invoice`, `Summarize email #1`, or `Draft reply #2`.",
         email_id=request.email_id,
+    )
+
+
+class GmailChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=1000)
+    references: list[str] = Field(default_factory=list, max_length=5)
+
+
+class GmailChatResponse(BaseModel):
+    answer: str
+    references: list[str]
+    draft: dict[str, str] | None = None
+
+
+@app.post("/gmail/chat", response_model=GmailChatResponse)
+async def gmail_chat(request: GmailChatRequest, authorization: Annotated[str | None, Header()] = None):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Connect Gmail to continue.")
+
+    prompt = request.message.strip()
+    normalized = prompt.casefold()
+    search = re.fullmatch(r"(?:search(?: for)?|find|dhoondo)\s+(.+)", prompt, re.IGNORECASE)
+    numbered = re.search(r"#(\d+)\b|\b(?:email|mail|reply|read|summarize)\s+(\d+)\s*$", normalized)
+    summarize = bool(re.search(r"\b(summarize|summarise|summary|khulasa)\b", normalized))
+    draft = bool(re.search(r"\b(draft|reply|jawab)\b", normalized))
+    read = bool(re.search(r"\b(read|open|parho)\b", normalized))
+    unread = bool(re.search(r"\bunread\b", normalized))
+    references = request.references
+
+    async with httpx.AsyncClient(base_url=BASE_URL, headers={"Authorization": authorization}, timeout=12) as provider:
+        context_token = gmail_client.set(provider)
+        try:
+            async with Client(mcp) as client:
+                if numbered and not search and (summarize or draft or read):
+                    number = int(numbered.group(1) or numbered.group(2))
+                    if not 1 <= number <= len(references):
+                        return GmailChatResponse(answer="Choose a number from the latest results.", references=references)
+                    action = "draft_reply" if draft else "summarize" if summarize else "read"
+                    result = (await client.call_tool(
+                        "read_gmail", {"message_id": references[number - 1], "action": action}
+                    )).structured_content
+                    return GmailChatResponse(
+                        answer=result.get("error") or result.get("answer") or "Review and edit this reply draft.",
+                        references=references,
+                        draft=result.get("draft"),
+                    )
+                if search or unread or summarize or normalized in {"inbox", "show inbox", "show emails", "show latest emails"}:
+                    result = (await client.call_tool("search_gmail", {
+                        "query": search.group(1) if search else "", "unread_only": unread, "summarize": summarize,
+                    })).structured_content
+                    if "error" in result:
+                        return GmailChatResponse(answer=result["error"], references=references)
+                    emails = result["emails"]
+                    lines = [
+                        f"#{index} · {mail['subject']} — {mail['sender']}"
+                        + (f"\n{mail['summary']}" if mail["summary"] else "")
+                        for index, mail in enumerate(emails, 1)
+                    ]
+                    return GmailChatResponse(
+                        answer="\n\n".join(lines) or "No Gmail messages matched.",
+                        references=[mail["id"] for mail in emails],
+                    )
+        finally:
+            gmail_client.reset(context_token)
+
+    return GmailChatResponse(
+        answer="Try Show unread emails, Search invoice, Summarize inbox, or Draft reply #1 after listing messages.",
+        references=references,
     )
