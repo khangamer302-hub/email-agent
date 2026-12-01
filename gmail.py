@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import binascii
 import re
 from contextvars import ContextVar
 from email.utils import parseaddr
@@ -40,8 +41,12 @@ def body_parts(payload):
     mime = payload.get("mimeType")
     data = payload.get("body", {}).get("data")
     if mime in {"text/plain", "text/html"} and data:
-        text = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
-        yield mime, text
+        try:
+            decoded = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+        except (ValueError, binascii.Error):
+            pass
+        else:
+            yield mime, decoded.decode("utf-8", "replace")
     for part in payload.get("parts", []):
         yield from body_parts(part)
 
@@ -54,21 +59,39 @@ async def gmail_get(path, **params):
     if response.status_code == 401:
         return {"error": "Your Gmail session expired. Sign out and connect Gmail again."}
     if response.status_code == 403:
-        return {"error": "Gmail access was denied. Reconnect with read access and check that the Gmail API is enabled."}
+        try:
+            details = response.json().get("error", {}).get("details", [])
+        except ValueError:
+            details = []
+        reasons = {item.get("reason") for item in details}
+        if "SERVICE_DISABLED" in reasons:
+            return {"error": "Gmail API is disabled in the Google Cloud project for this app. Enable it there, then retry."}
+        if "ACCESS_TOKEN_SCOPE_INSUFFICIENT" in reasons:
+            return {"error": "Google did not grant Gmail read access. Sign out, reconnect Gmail, and allow it to read your email."}
+        return {"error": "Google denied Gmail access (403). Check the account's Gmail permissions and reconnect."}
     if response.status_code == 404:
         return {"error": "This Gmail message could not be found."}
     if not response.is_success:
         return {"error": "Gmail could not complete this request. Please try again."}
-    return response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        return {"error": "Gmail returned an unreadable response. Please try again."}
+    if not isinstance(data, dict):
+        return {"error": "Gmail returned an unexpected response. Please try again."}
+    return data
 
 
-async def load_message(message_id):
-    data = await gmail_get(f"messages/{message_id}", format="full")
+async def load_message(message_id, include_body=True):
+    params = {"format": "full"} if include_body else {
+        "format": "metadata", "metadataHeaders": ["From", "Subject"]
+    }
+    data = await gmail_get(f"messages/{message_id}", **params)
     if "error" in data:
         return data
     payload = data.get("payload", {})
     headers = {header["name"].lower(): header["value"] for header in payload.get("headers", [])}
-    parts = list(body_parts(payload))
+    parts = list(body_parts(payload)) if include_body else []
     text = next((body for mime, body in parts if mime == "text/plain" and body.strip()), "")
     if not text:
         html = next((body for mime, body in parts if mime == "text/html"), "")
@@ -102,14 +125,15 @@ async def search_gmail(query: str = "", unread_only: bool = False, summarize: bo
     results = await gmail_get("messages", q=gmail_query, maxResults=5)
     if "error" in results:
         return results
-    emails = await asyncio.gather(*(load_message(item["id"]) for item in results.get("messages", [])))
-    for email in emails:
-        if "error" in email:
-            return email
+    emails = await asyncio.gather(*(load_message(item["id"], include_body=summarize)
+                                    for item in results.get("messages", [])))
+    available = [email for email in emails if "error" not in email]
+    if emails and not available:
+        return emails[0]
     return {"emails": [
         {**{key: email[key] for key in ("id", "subject", "sender")},
          "summary": message_summary(email) if summarize else ""}
-        for email in emails
+        for email in available
     ]}
 
 

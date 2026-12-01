@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import traceback
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import httpx
@@ -82,8 +85,14 @@ if prompt and prompt.strip():
     with st.spinner("Checking the inbox…"):
         try:
             result = asyncio.run(ask(prompt, st.session_state.email_id, st.session_state.references, access_token))
-        except Exception:
-            st.error("The inbox is temporarily unavailable. Please try again.")
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            st.error(f"The app could not process the inbox request (HTTP {status}).")
+        except Exception as error:
+            frames = traceback.extract_tb(error.__traceback__)
+            location = " → ".join(f"{Path(frame.filename).name}:{frame.lineno}" for frame in frames[-5:])
+            logging.getLogger(__name__).error("Inbox request failed (%s): %s", type(error).__name__, location)
+            st.error(f"The inbox request failed ({type(error).__name__}). Please try again.")
         else:
             st.session_state.email_id = result.get("email_id")
             st.session_state.references = result.get("references", [])
