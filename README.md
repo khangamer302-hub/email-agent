@@ -1,6 +1,16 @@
-# Inbox Assistant
+# Email Agent (Inbox Assistant)
 
-A Streamlit chatbot for searching a sample inbox, reading and summarizing messages, and drafting editable replies. The demo uses a rule-based chat interface and sample data. No API keys are required. Opening a draft launches the user's email client.
+Email Agent is a Gmail chatbot built with Streamlit, FastAPI, and FastMCP. Connect your Google account to search your Gmail inbox, read and summarize messages, and prepare editable replies. Each connected user grants read-only access to their own inbox through Google OAuth. Drafts open in your email client for review and sending.
+
+[Open the live app on Streamlit Community Cloud](https://email-agent-kxhwqvdryxb3xap3eoqrpt.streamlit.app/)
+
+## Try it
+
+1. Select **Connect Gmail** and sign in with an approved Google account while OAuth is in Testing mode.
+2. Choose **Show inbox** or **Show unread emails**, or type `Search invoice` in the chat.
+3. Use `Read #1`, `Summarize #1`, or `Draft reply #1` on the latest results.
+
+The live app also offers a sample inbox that you can try without signing in.
 
 ## Run locally
 
